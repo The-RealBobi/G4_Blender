@@ -5478,6 +5478,7 @@ def export_dae(
         "format": "level5-g4-native-mesh",
         "version": 1,
         "source": str(path),
+        "skeleton_source": skeleton_source,
         "materials": {name: str(texture) if texture else None for name, texture in used_materials.items()},
         "meshes": [
             {

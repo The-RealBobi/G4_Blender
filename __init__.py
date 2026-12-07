@@ -1,7 +1,7 @@
 bl_info = {
     "name": "Level-5 G4 Blender Tools",
     "author": "Bobi",
-    "version": (2, 1, 2),
+    "version": (2, 1, 3),
     "blender": (4, 0, 0),
     "location": "File > Import/Export; View3D > Sidebar > Level-5",
     "description": "Import, animate and port Level-5 G4 game assets.",
@@ -532,6 +532,11 @@ class G4ImporterPreferences(AddonPreferences):
         default=default_python(),
         description="Python executable used to run g4_model_probe.py",
     )
+    dds_encoder: StringProperty(
+        name="DDS Encoder",
+        subtype="FILE_PATH",
+        description="Optional path to Microsoft DirectXTex texconv.exe or Xcode TextureConverter",
+    )
     probe_script: StringProperty(
         name="Exporter Script",
         subtype="FILE_PATH",
@@ -680,6 +685,7 @@ class G4ImporterPreferences(AddonPreferences):
         shared_box = layout.box()
         shared_box.label(text="Shared Runtime")
         shared_box.prop(self, "python_path")
+        shared_box.prop(self, "dds_encoder")
         shared_box.prop(self, "probe_script")
         shared_box.prop(self, "raw_data_root")
         shared_box.prop(self, "chara_model_xml")
@@ -1004,6 +1010,8 @@ def import_native_g4_mesh(native_path: Path, custom_normals: bool = True, target
     source_model = str(payload.get("source") or native_path)
     if armature is None and names and bind_matrices:
         armature = create_native_g4_armature(skeleton)
+        if payload.get("skeleton_source"):
+            armature["g4_export_skeleton_source"] = payload["skeleton_source"]
         armature.name = Path(source_model).stem
         armature.data.name = armature.name
         imported.add(armature.name)

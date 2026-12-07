@@ -61,7 +61,7 @@ def _compositor_tree(scene: bpy.types.Scene) -> bpy.types.NodeTree:
 
 def _outline_group() -> bpy.types.NodeTree:
     group = bpy.data.node_groups.get(GROUP_NAME)
-    if group is not None and group.get("g4_outline_schema") == 2:
+    if group is not None and group.get("g4_outline_schema") == 4:
         return group
     if group is not None:
         group.nodes.clear()
@@ -111,25 +111,41 @@ def _outline_group() -> bpy.types.NodeTree:
     depth = math("MAXIMUM", inp.outputs["Depth"], .001)
     depth = math("LOGARITHM", depth, 2.718281828)
     seam, normal, silhouette, normal_mask = 0.0, 0.0, 0.0, 0.0
-    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1)):
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1), (.5, 0), (-.5, 0), (0, .5), (0, -.5)):
         adjacent = separate(shifted(inp.outputs["Data"], dx, dy))
         delta_r = math("ABSOLUTE", math("SUBTRACT", center[0], adjacent[0]), 0.0)
         delta_g = math("ABSOLUTE", math("SUBTRACT", center[1], adjacent[1]), 0.0)
-        seam = math("MAXIMUM", seam, delta_r)
+        seam = math("ADD", seam, delta_r)
         normal_mask = math("ADD", normal_mask, delta_g)
         delta_n = math("ABSOLUTE", math("SUBTRACT", center[2], adjacent[2]), 0.0)
-        normal = math("MAXIMUM", normal, delta_n)
+        normal = math("ADD", normal, delta_n)
+        if max(abs(dx), abs(dy)) < 1:
+            continue
         adjacent_depth = shifted(depth, dx, dy)
         delta_z = math("ABSOLUTE", math("SUBTRACT", depth, adjacent_depth), 0.0)
         silhouette = math("MAXIMUM", silhouette, delta_z)
-    seam = math("MULTIPLY", seam, 5.0, clamp=True)
-    normal = math("MULTIPLY", math("SUBTRACT", normal, .30), 8.0, clamp=True)
+    # Neighbour responses accumulate in the native mask pass. Blender still
+    # supplies a scalar facing value, so scale the sum for this approximation.
+    seam = math("MULTIPLY", seam, 2.5, clamp=True)
+    normal = math("MULTIPLY", math("SUBTRACT", normal, .30), 2.0, clamp=True)
     silhouette = math("MULTIPLY", math("SUBTRACT", silhouette, .015), 40.0, clamp=True)
     # Packed R (vertex green) draws seams; packed G (vertex red) only gates
     # normal edges. Treating G as ink exposes interpolated facial triangles.
     normal_gate = math("MULTIPLY", math("SUBTRACT", .25, math("MULTIPLY", normal_mask, .5)), 256.0, clamp=True)
     normal = math("MULTIPLY", normal, normal_gate)
-    edge = math("MAXIMUM", seam, math("MAXIMUM", normal, silhouette))
+    detail = math("MAXIMUM", seam, normal)
+    neighbours = 0.0
+    for dx, dy in ((1, 0), (-1, 0), (0, 1), (0, -1),
+                   (.5, .5), (-.5, .5), (.5, -.5), (-.5, -.5)):
+        neighbours = math("ADD", neighbours, shifted(detail, dx, dy))
+    tone = math("ADD", math("MULTIPLY", detail, .2), math("MULTIPLY", neighbours, .1))
+    # Approximate the captured edge-tone lookup at the standard character weight.
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    for position, strength in ((.055, .06), (.181, .37), (.37, .57), (.496, .66), (.622, .85), (.748, 1.0)):
+        ramp.color_ramp.elements.new(position).color = (strength, strength, strength, 1.0)
+    links.new(tone, ramp.inputs["Fac"])
+    edge = math("MAXIMUM", separate(ramp.outputs["Color"])[0], silhouette)
     weight = math("MULTIPLY", inp.outputs["Weight"], 1.4, clamp=True)
     edge = math("MULTIPLY", edge, weight)
     edge = math("MULTIPLY", edge, inp.outputs["Coverage"], clamp=True)
@@ -149,7 +165,7 @@ def _outline_group() -> bpy.types.NodeTree:
     source_alpha = separate(inp.outputs["Image"])[3]
     links.new(source_alpha, alpha.inputs[1])
     links.new(alpha.outputs[0], out.inputs[0])
-    group["g4_outline_schema"] = 2
+    group["g4_outline_schema"] = 4
     return group
 
 

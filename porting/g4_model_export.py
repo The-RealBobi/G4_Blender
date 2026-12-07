@@ -1,5 +1,6 @@
 """Blender entry point for standalone authored model packages."""
 
+from array import array
 from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Callable
@@ -15,7 +16,7 @@ from mathutils import Matrix
 
 from .g4_model_writer import AuthoredMaterial, AuthoredTexture, bc7_dds_header, build_authored_model, build_authored_texture_archive, build_model_pack
 from .g4_port import (Mesh, Vertex, RecordRule, STABLE_CUSTOM_VERTEX_COLOR,
-                      apply_record_outline_rules, png_to_dds)
+                      apply_record_outline_rules, png_to_dds, require_texture_converter)
 try:
     from ..formats.export_provenance import mark_export
     from ..formats.g4_axes import g4_from_blender_matrix
@@ -110,26 +111,42 @@ def _material_source(material: bpy.types.Material | None) -> MaterialSource:
                           bpy.data.images.get(material.get('g4_export_occlusion_image', '')))
 
 
-def _image_texture(name: str, image: bpy.types.Image | None, color: tuple[float, ...], cache: Path) -> AuthoredTexture:
-    target = image if image is not None else bpy.data.images.new(name, width=8, height=8)
-    original_format = target.file_format
+def _image_texture(name: str, image: bpy.types.Image | None, color: tuple[float, ...], cache: Path, converter: Path | None = None) -> AuthoredTexture:
+    width, height = image.size if image is not None else (8, 8)
+    if width <= 0 or height <= 0:
+        filename = Path(image.filepath_raw.replace(chr(92), '/')).name if image is not None else ''
+        label = filename or (image.name if image is not None else name)
+        raise ValueError(f"Texture {label!r} has no readable pixels. Relink it or pack the image before exporting.")
+    if width > 8192 or height > 8192:
+        label = image.name if image is not None else name
+        raise ValueError(f"Texture {label!r} is {width} x {height}. The maximum is 8192 pixels per side.")
+    original_format = image.file_format if image is not None else None
+    target = image
+    if not original_format:
+        # Blender can load DDS while exposing no writable file_format enum for it.
+        target = bpy.data.images.new(name, width=width, height=height, alpha=True,
+                                     float_buffer=image is not None and image.is_float)
     try:
         if image is None:
             target.generated_color = color
-        width, height = target.size
-        if not 0 < width <= 8192 or not 0 < height <= 8192:
-            raise ValueError(f"Texture {name!r} requires readable image data up to 8192 pixels per side")
+        elif target != image:
+            target.colorspace_settings.name = image.colorspace_settings.name
+            target.alpha_mode = image.alpha_mode
+            # Copy the live pixels, including packed data and unsaved paint.
+            pixels = array('f', [0.]) * (width * height * 4)
+            image.pixels.foreach_get(pixels)
+            target.pixels.foreach_set(pixels)
         png = cache / f'{name}.png'
         target.file_format = 'PNG'
-        # Image.copy() reloads the backing pixels and loses unsaved texture paint.
         target.save(filepath=str(png), save_copy=True)
         mips = max(1, max(width, height).bit_length() - 2)
-        payload = png_to_dds(png, bc7_dds_header(width, height, mips))
+        payload = png_to_dds(png, bc7_dds_header(width, height, mips), converter=converter)
         return AuthoredTexture(name, payload)
     finally:
-        target.file_format = original_format
-        if image is None:
+        if target != image:
             bpy.data.images.remove(target)
+        else:
+            target.file_format = original_format
 
 
 def _scene_geometry(context: bpy.types.Context, selected_only: bool) -> tuple[
@@ -145,8 +162,6 @@ def _scene_geometry(context: bpy.types.Context, selected_only: bool) -> tuple[
     if len(rigs) > 1:
         raise ValueError('Independent export supports one armature per model')
     rig = next(iter(rigs), None)
-    if rig and any(bone.name in NATIVE_HELPER_NAMES for bone in rig.data.bones):
-        raise ValueError('The armature uses reserved motion-helper names; use an authored rig without native helpers')
     if rig and any(bone.bbone_segments > 1 for bone in rig.data.bones if bone.use_deform):
         raise ValueError('Independent export requires ordinary bones without segmented B-Bone deformation')
     nondeforming = {bone.name for bone in rig.data.bones if not bone.use_deform} if rig else set()
@@ -253,21 +268,35 @@ def _scene_geometry(context: bpy.types.Context, selected_only: bool) -> tuple[
 
 def _scene_skeleton(meshes: list[Mesh], rig: bpy.types.Object | None) -> list[G4SKNode]:
     conversion = g4_from_blender_matrix()
-    globals_ = [Matrix.Identity(4) for _ in NATIVE_HELPER_NAMES]
-    names = list(NATIVE_HELPER_NAMES)
-    parents = [None, 0, 0, 2]
-    if rig is not None:
-        bones = list(rig.data.bones)
-        pending = list(bones)
-        while pending:
-            ready = [bone for bone in pending if bone.parent is None or bone.parent.name in names]
-            if not ready:
-                raise ValueError('The armature hierarchy cannot be ordered parent first')
-            for bone in ready:
-                parents.append(names.index(bone.parent.name) if bone.parent else 2)
-                names.append(bone.name)
-                globals_.append(conversion @ rig.matrix_world @ bone.matrix_local @ conversion.inverted())
-                pending.remove(bone)
+    bones = list(rig.data.bones) if rig is not None else []
+    existing = {bone.name for bone in bones}
+    names = []
+    globals_ = []
+    parents = []
+    for name, parent in zip(NATIVE_HELPER_NAMES, (None, 'output', 'output', 'c_global_0_0')):
+        if name in existing:
+            continue
+        if parent is not None and parent not in names:
+            parent = None
+        names.append(name)
+        parents.append(names.index(parent) if parent is not None else None)
+        globals_.append(Matrix.Identity(4))
+    pending = list(bones)
+    while pending:
+        ready = [bone for bone in pending if bone.parent is None or bone.parent.name in names]
+        if not ready:
+            raise ValueError('The armature hierarchy cannot be ordered parent first')
+        for bone in ready:
+            parent = bone.parent.name if bone.parent else None
+            if parent is None and not existing.intersection(NATIVE_HELPER_NAMES):
+                parent = 'c_global_0_0'
+            parents.append(names.index(parent) if parent is not None else None)
+            names.append(bone.name)
+            bind = bone.get('g4_bind_matrix')
+            matrix = (Matrix(tuple(tuple(bind[row:row+4]) for row in range(0, 16, 4)))
+                      if bind is not None and len(bind) == 16 else bone.matrix_local @ conversion.inverted())
+            globals_.append(conversion @ rig.matrix_world @ matrix)
+            pending.remove(bone)
     radii = [0.] * len(names)
     indices = {name: index for index, name in enumerate(names)}
     for mesh in meshes:
@@ -296,6 +325,53 @@ def _scene_skeleton(meshes: list[Mesh], rig: bpy.types.Object | None) -> list[G4
     return nodes
 
 
+def _original_skeleton(rig, model_sources: set[str]) -> tuple[bytes, list[str]] | None:
+    if rig is None or not any(bone.get('g4_bind_matrix') is not None for bone in rig.data.bones):
+        return None
+    basis = g4_from_blender_matrix() @ rig.matrix_world
+    if any(abs(basis[r][c] - (r == c)) > 1e-5 for r in range(4) for c in range(4)):
+        return None
+
+    from .g4_model_probe import (configure_raw_data_root_from_path, find_skeleton_for_model,
+                                 g4sk_entries_from_candidate, parse_g4sk, resolve_g4sk_from_chara_model)
+
+    def candidates():
+        source = str(rig.get('g4_export_skeleton_source', ''))
+        if source:
+            path = Path(source.split('::', 1)[0].split(' via ', 1)[0])
+            for data, _ in g4sk_entries_from_candidate(path):
+                yield data
+        for value in sorted(model_sources - {''}):
+            path = Path(value)
+            if path.is_file():
+                configure_raw_data_root_from_path(path)
+                data, _ = find_skeleton_for_model(path, path.read_bytes() if path.suffix.lower() == '.g4pkm' else None)
+                if data is None:
+                    data, _ = resolve_g4sk_from_chara_model(path)
+                if data is not None:
+                    yield data
+
+    for data in candidates():
+        info = parse_g4sk(data)
+        names = info['names']
+        if (len(names) != len(rig.data.bones)
+                or len(info['parent_indices']) != len(names)
+                or len(info['bind_matrices']) != len(names)):
+            continue
+        for name, bind, parent_index in zip(names, info['bind_matrices'], info['parent_indices']):
+            bone = rig.data.bones.get(name)
+            if bone is None:
+                break
+            parent = names[parent_index] if 0 <= parent_index < len(names) else None
+            stored = bone.get('g4_bind_matrix')
+            if ((bone.parent.name if bone.parent else None) != parent or stored is None or len(stored) != 16
+                    or any(abs(a - b) > 1e-5 for a, b in zip(stored, bind))):
+                break
+        else:
+            return data, names
+    return None
+
+
 def export_authored_model(context: bpy.types.Context, directory: Path, model_name: str, selected_only: bool) -> Path:
     return export_model_package(context, directory, model_name, selected_only, 'dx11', None)
 
@@ -315,26 +391,36 @@ def export_model_package(context: bpy.types.Context, directory: Path, model_name
     destination = directory / model_name
     if destination.exists():
         raise FileExistsError(f"The package {model_name!r} already exists; choose another name or folder")
+    from .. import addon_preferences
+
+    configured = getattr(addon_preferences(), 'dds_encoder', '')
+    converter = Path(bpy.path.abspath(configured)) if configured else require_texture_converter()
+    if not converter.is_file():
+        raise ValueError(f"DDS Encoder path is not a file: {converter}. Update it in the Level-5 add-on preferences.")
+    converter = converter.absolute()
     meshes, materials, sources, rig = _scene_geometry(context, selected_only)
-    nodes = _scene_skeleton(meshes, rig)
+    objects = context.selected_objects if selected_only else context.scene.objects
+    native = _original_skeleton(rig, {str(obj.get('g4_native_model_source', '')) for obj in objects
+                                      if obj.type == 'MESH' and obj.visible_get()})
+    nodes = [] if native is not None else _scene_skeleton(meshes, rig)
     directory.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='.g4-model-', dir=directory) as temporary:
         cache = Path(temporary)
-        textures = [_image_texture('neutral', None, (1., 1., 1., 1.), cache)]
+        textures = [_image_texture('neutral', None, (1., 1., 1., 1.), cache, converter)]
         output_materials = []
         for index, source in enumerate(sources):
             name = f'{model_name}_{index:02d}'
             image = source.base_image.image if source.base_image else None
-            textures.append(_image_texture(name, image, source.base_color, cache))
+            textures.append(_image_texture(name, image, source.base_color, cache, converter))
             normal_name = None
             if source.normal_image is not None:
                 normal_name = f'{name}nml'
-                textures.append(_image_texture(normal_name, source.normal_image.image, (), cache))
+                textures.append(_image_texture(normal_name, source.normal_image.image, (), cache, converter))
             slots = []
             for suffix, image in (('line', source.line_image), ('oc', source.occlusion_image)):
                 slot_name = f'{name}{suffix}' if image is not None else 'neutral'
                 if image is not None:
-                    textures.append(_image_texture(slot_name, image, (), cache))
+                    textures.append(_image_texture(slot_name, image, (), cache, converter))
                 slots.append(slot_name)
             output_materials.append(AuthoredMaterial(f'{name}M', name, slots[0], slots[1], source.alpha_blend, normal_name))
         for mesh in meshes:
@@ -342,13 +428,13 @@ def export_model_package(context: bpy.types.Context, directory: Path, model_name
         from .. import bl_info
 
         version = bl_info["version"]
-        resources = build_authored_model(meshes, output_materials, textures, nodes)
+        resources = build_authored_model(meshes, output_materials, textures, nodes, native_skeleton=native)
         package = cache / 'package'
         common = package / 'data/common/chr' / model_name
         common.mkdir(parents=True)
         model_path = common / f'{model_name}.{model_format}'
         model = mark_export(resources.g4md, '.g4md', version)
-        skeleton = mark_export(resources.g4sk, '.g4sk', version)
+        skeleton = resources.g4sk if native is not None else mark_export(resources.g4sk, '.g4sk', version)
         skeleton_path = common / f'{model_name}.g4sk'
         (common / f'{model_name}.g4mg').write_bytes(mark_export(resources.g4mg, '.g4mg', version))
         if model_format == 'g4pkm':

@@ -2,18 +2,22 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import os
+import platform
 import re
 import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import urllib.request
 import xml.etree.ElementTree as ET
 import zlib
 from dataclasses import dataclass, replace
+from http.client import HTTPException
 from pathlib import Path
 
 try:
@@ -3381,16 +3385,90 @@ def normalize_replacement_dds(payload: bytes, native_payload: bytes) -> bytes:
 
 
 def texture_converter_path() -> Path | None:
-    configured = os.environ.get("LEVEL5_G4_TEXTURE_CONVERTER", "")
-    candidates = [Path(configured)] if configured else []
-    candidates.append(Path("/Applications/Xcode.app/Contents/Developer/usr/bin/TextureConverter"))
-    texconv = shutil.which("texconv")
-    if texconv:
-        candidates.append(Path(texconv))
-    return next((candidate for candidate in candidates if candidate.is_file()), None)
+    configured = os.environ.get("LEVEL5_G4_TEXTURE_CONVERTER", "").strip()
+    if configured:
+        path = Path(os.path.expandvars(configured.strip('"'))).expanduser()
+        if path.is_file():
+            return path.resolve()
+    if sys.platform == "win32":
+        executable = shutil.which("texconv.exe")
+        if executable:
+            return Path(executable).absolute()
+        for variable, prefix in (("LOCALAPPDATA", ("Microsoft",)), ("ProgramFiles", ())):
+            folder = os.environ.get(variable)
+            if folder:
+                candidate = Path(folder).joinpath(*prefix, "WinGet", "Links", "texconv.exe")
+                if candidate.is_file():
+                    return candidate
+        return None
+    if sys.platform == "darwin":
+        converter = Path("/Applications/Xcode.app/Contents/Developer/usr/bin/TextureConverter")
+        if converter.is_file():
+            return converter
+    executable = shutil.which("texconv")
+    return Path(executable).absolute() if executable else None
 
 
-def png_to_dds(path: Path, native_payload: bytes) -> bytes:
+TEXCONV_RELEASE = "may2026"
+TEXCONV_ASSETS = {
+    "amd64": ("texconv.exe", 966480, "dcfdec10244e02cf5037fba089c55fb7e1326b1c8181742d77d15fa5cb5eef06"),
+    "arm64": ("texconv_arm64.exe", 914808, "4cea9738f92dbadd5955d545edb67aa6ba1e9c3b24f32462bf2e1791cbe713f8"),
+}
+
+
+def download_windows_texture_converter() -> Path:
+    machine = platform.machine().casefold()
+    architecture = {"x86_64": "amd64", "aarch64": "arm64"}.get(machine, machine)
+    if architecture not in TEXCONV_ASSETS:
+        raise RuntimeError(f"No automatic DirectXTex download for Windows {machine or 'unknown architecture'}.")
+    asset, size, digest = TEXCONV_ASSETS[architecture]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    local = Path(local_app_data) if local_app_data else Path.home() / "AppData" / "Local"
+    target = local / "Level5" / "G4_Blender" / "encoders" / TEXCONV_RELEASE / architecture / "texconv.exe"
+
+    def matches(path: Path) -> bool:
+        if not path.is_file() or path.stat().st_size != size:
+            return False
+        return hashlib.sha256(path.read_bytes()).hexdigest() == digest
+
+    try:
+        if matches(target):
+            return target
+        url = f"https://github.com/microsoft/DirectXTex/releases/download/{TEXCONV_RELEASE}/{asset}"
+        with urllib.request.urlopen(url, timeout=20) as response:
+            payload = response.read(size + 1)
+        if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+            raise OSError("the downloaded executable failed its size or SHA-256 check")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix="download-", dir=target.parent) as directory:
+            temporary = Path(directory) / "texconv.exe"
+            temporary.write_bytes(payload)
+            try:
+                temporary.replace(target)
+            except OSError:
+                if not matches(target):
+                    raise
+    except (OSError, HTTPException) as error:
+        raise RuntimeError(
+            f"Could not download or cache DirectXTex texconv.exe: {error}. "
+            "Install Microsoft.DirectXTex.Texconv with winget or select it in the add-on preferences under DDS Encoder."
+        ) from error
+    return target
+
+
+def require_texture_converter() -> Path:
+    converter = texture_converter_path()
+    if converter is not None:
+        return converter
+    if sys.platform == "win32":
+        return download_windows_texture_converter()
+    raise RuntimeError(
+        "DDS encoder not found. Install Xcode TextureConverter on macOS, or set "
+        "LEVEL5_G4_TEXTURE_CONVERTER to the encoder executable."
+    )
+
+
+def png_to_dds(path: Path, native_payload: bytes, *, converter: Path | None = None) -> bytes:
     """Encode a PNG in the exact compressed DDS family expected by the template."""
     compression = native_dds_compression(native_payload)
     if not compression:
@@ -3398,17 +3476,12 @@ def png_to_dds(path: Path, native_payload: bytes) -> bytes:
             "The native DX11 texture format is unsupported for PNG replacement. "
             "Provide a DDS encoded like the original texture."
         )
-    converter = texture_converter_path()
     if converter is None:
-        raise RuntimeError(
-            "A native DDS encoder is required to replace this DX11 texture. "
-            "Install Xcode TextureConverter on macOS or DirectXTex texconv on Windows, "
-            "or set LEVEL5_G4_TEXTURE_CONVERTER to its executable."
-        )
+        converter = require_texture_converter()
     mip_count = max(1, struct.unpack_from("<I", native_payload, 28)[0])
     with tempfile.TemporaryDirectory(prefix="g4-dds-") as directory:
         output_dir = Path(directory)
-        if converter.name.casefold() in {"texconv", "texconv.exe"}:
+        if sys.platform == "win32" or converter.name.casefold() in {"texconv", "texconv.exe", "texconv_arm64.exe"}:
             command = [
                 str(converter), "-f", f"{compression}_UNORM", "-m", str(mip_count),
                 "-o", str(output_dir), str(path),
@@ -3424,7 +3497,10 @@ def png_to_dds(path: Path, native_payload: bytes) -> bytes:
                 "--compression_quality=Fastest", "--alpha_mode=Preserve",
                 f"--max_mipmaps={mip_count}", "--file_format=DDS", f"--output={output}", str(path),
             ]
-        completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        try:
+            completed = subprocess.run(command, capture_output=True, text=True, check=False)
+        except OSError as error:
+            raise RuntimeError(f"Could not launch DDS encoder {converter}: {error}") from error
         if not output.is_file():
             upper_extension = output.with_suffix(".DDS")
             if upper_extension.is_file():

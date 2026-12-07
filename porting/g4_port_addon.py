@@ -4421,6 +4421,9 @@ def run_port(context, filepath: str = "") -> tuple[dict, Path]:
     from .. import bl_info
 
     env = dict(os.environ, LEVEL5_G4_EXPORT_VERSION=".".join(map(str, bl_info["version"])))
+    encoder = getattr(prefs, "dds_encoder", "")
+    if encoder:
+        env["LEVEL5_G4_TEXTURE_CONVERTER"] = bpy.path.abspath(encoder)
     completed = subprocess.run(command, capture_output=True, text=True, check=False, env=env)
     with trace_path.open("a", encoding="utf-8") as stream:
         stream.write("\nConverter command:\n" + shlex.join(command) + "\n")

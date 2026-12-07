@@ -3886,16 +3886,6 @@ def decode_event_point_motions(
     return motions
 
 
-SOURCE_TO_BLENDER = Matrix(
-    (
-        (1.0, 0.0, 0.0, 0.0),
-        (0.0, 0.0, -1.0, 0.0),
-        (0.0, 1.0, 0.0, 0.0),
-        (0.0, 0.0, 0.0, 1.0),
-    )
-)
-
-
 def migrate_event_light_visibility(scene) -> int:
     updated = 0
     for obj in scene.objects:
@@ -4319,6 +4309,8 @@ def point_global_samples(motion: dict, target_name: str) -> list[Matrix]:
     except ValueError:
         return []
 
+    to_blender = blender_from_g4_matrix()
+    to_source = g4_from_blender_matrix()
     result = []
     for frame_index in range(len(motion.get("frames") or [])):
         cache = {}
@@ -4345,7 +4337,7 @@ def point_global_samples(motion: dict, target_name: str) -> list[Matrix]:
             return global_matrix
 
         source = resolve(target_index)
-        result.append(SOURCE_TO_BLENDER @ source @ SOURCE_TO_BLENDER.inverted())
+        result.append(to_blender @ source @ to_source)
     return result
 
 

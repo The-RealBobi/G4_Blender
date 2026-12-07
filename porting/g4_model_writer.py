@@ -150,12 +150,12 @@ def build_authored_texture_archive(textures: list[AuthoredTexture], platform: st
 
 
 def _model_descriptor(meshes: list[Mesh], records: list[dict], materials: list[AuthoredMaterial],
-                      textures: list[AuthoredTexture], nodes: list[G4SKNode], palettes: list[list[int]]) -> bytes:
+                      textures: list[AuthoredTexture], joint_names: list[str], palettes: list[list[int]]) -> bytes:
     mesh_hashes = _names([mesh.name for mesh in meshes], 'Mesh')
     material_hashes = _names([material.name for material in materials], 'Material')
     texture_names = [texture.name for texture in textures]
     texture_hashes = _names(texture_names, 'Texture')
-    joint_hashes = _names([node.name for node in nodes], 'Joint')
+    joint_hashes = _names(joint_names, 'Joint')
     bindings = [(("base", material.base_texture), ("line", material.line_texture), ("oc", material.occlusion_texture))
                 + ((("nml", material.normal_texture),) if material.normal_texture is not None else ())
                 for material in materials]
@@ -167,7 +167,7 @@ def _model_descriptor(meshes: list[Mesh], records: list[dict], materials: list[A
     md[:4] = b'G4MD'
     struct.pack_into('<HH', md, 4, 0xA0, 104)
     struct.pack_into('<H', md, 10, 0x28)
-    struct.pack_into('<HHHBBBBH', md, 0x20, len(meshes), len(materials), len(nodes),
+    struct.pack_into('<HHHBBBBH', md, 0x20, len(meshes), len(materials), len(joint_names),
                      1, len(textures), len(shader_hashes), 3, len(uv_hashes))
     struct.pack_into('<II', md, 0x50, records[0]['vertex_buffer_size'], records[0]['index_buffer_size'])
     struct.pack_into('<I', md, 0x5C, records[0]['index_base'])
@@ -274,17 +274,22 @@ def build_model_pack(stem: str, model: bytes, skeleton: bytes) -> bytes:
 
 
 def build_authored_model(meshes: list[Mesh], materials: list[AuthoredMaterial],
-                         textures: list[AuthoredTexture], nodes: list[G4SKNode]) -> ModelResources:
+                         textures: list[AuthoredTexture], nodes: list[G4SKNode],
+                         *, native_skeleton: tuple[bytes, list[str]] | None = None) -> ModelResources:
     if not meshes or not 0 < len(materials) <= 256:
         raise ValueError('Authored export requires meshes and 1 to 256 materials')
-    joint_indices = {node.name: index for index, node in enumerate(nodes)}
-    header = bytearray(0x40)
-    header[:4] = b'G4SK'
-    struct.pack_into('<HH', header, 4, 0x40, 104)
-    struct.pack_into('<H', header, 10, 0x10)
-    header[0x22] = 4
-    skeleton = write_g4sk_v104(bytes(header), nodes)
-    validate_authored_bind_pose(nodes)
+    if native_skeleton is None:
+        joint_names = [node.name for node in nodes]
+        header = bytearray(0x40)
+        header[:4] = b'G4SK'
+        struct.pack_into('<HH', header, 4, 0x40, 104)
+        struct.pack_into('<H', header, 10, 0x10)
+        header[0x22] = 4
+        skeleton = write_g4sk_v104(bytes(header), nodes)
+        validate_authored_bind_pose(nodes)
+    else:
+        skeleton, joint_names = native_skeleton
+    joint_indices = {name: index for index, name in enumerate(joint_names)}
     archive = build_authored_texture_archive(textures, 'dx11')
     prepared = []
     for mesh in meshes:
@@ -306,7 +311,10 @@ def build_authored_model(meshes: list[Mesh], materials: list[AuthoredMaterial],
             if any(abs(v) > 3.4028234663852886e38 for v in vertex.uv):
                 raise ValueError(f"Mesh {mesh.name!r} has UV coordinates outside the float32 range")
             if len(vertex.influences) > 8:
-                raise ValueError(f"Mesh {mesh.name!r} exceeds eight skin influences per vertex")
+                raise ValueError(
+                    f"Mesh {mesh.name!r} has a vertex with {len(vertex.influences)} skin influences. "
+                    "Review the vertex groups and limit each vertex to eight deform weights."
+                )
             if any(name not in joint_indices or not math.isfinite(weight) or weight <= 0
                    for name, weight in vertex.influences):
                 raise ValueError(f"Mesh {mesh.name!r} has an unknown joint or invalid skin weight")
@@ -345,7 +353,7 @@ def build_authored_model(meshes: list[Mesh], materials: list[AuthoredMaterial],
                                   uv_formats=[uv_format] * len(prepared))
     if any(record['unresolved_influences'] for record in records):
         raise ValueError('Authored geometry has unresolved skin influences')
-    descriptor = _model_descriptor(prepared, records, materials, textures, nodes, palettes)
+    descriptor = _model_descriptor(prepared, records, materials, textures, joint_names, palettes)
     validate_generated_model(descriptor, geometry)
     validate_model_texture_bindings(descriptor, archive)
     return ModelResources(descriptor, geometry, skeleton, archive)

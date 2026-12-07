@@ -1,7 +1,7 @@
 # Level-5 G4 Blender Tools
 
 <p>
-  <a href="LICENSE.MD"><img alt="Licence GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
+  <a href="LICENSE.md"><img alt="Licence GPL-3.0-or-later" src="https://img.shields.io/badge/license-GPL--3.0--or--later-blue"></a>
   <img alt="Blender 4.1 or newer" src="https://img.shields.io/badge/Blender-4.1%2B-orange">
 </p>
 
@@ -46,6 +46,8 @@ Compatibility can vary between games and assets, so support for every file isn't
 
 ## License
 
-G4_Blender is licensed under the **GNU General Public License v3.0 or later**. See [LICENSE.MD](LICENSE.MD) for details.
+G4_Blender is licensed under the **GNU General Public License v3.0 or later**. See [LICENSE.md](LICENSE.md) for details.
 
 Independent model export supports both **G4MD file** and **G4PKM file** under **File > Export > LEVEL5 files > Models**. G4PKM contains the model descriptor and skeleton. Keep the exported G4MG and platform G4TX files alongside the package in their original folders.
+
+On Windows, G4_Blender uses DirectXTex texconv.exe for DDS conversion. When a compatible encoder is missing, it downloads and verifies the official binary on the first export that needs it.
